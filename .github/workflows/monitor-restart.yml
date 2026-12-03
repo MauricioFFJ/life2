@@ -2,7 +2,7 @@ name: Reset Workflows
 
 on:
   workflow_run:
-    workflows: 
+    workflows:
       - "Persistent Login (Contas 1-5)"
       - "Persistent Login (Contas 6-10)"
       - "Persistent Login (Contas 11-15)"
@@ -15,59 +15,77 @@ on:
       - "Persistent Login (Contas 46-50)"
     types:
       - completed
-      
+
 permissions:
   actions: write
-  
+
 jobs:
   restart:
     if: ${{ vars.HABILITAR_REINICIO == 'true' }}
     runs-on: ubuntu-latest
+
     steps:
-      - name: Dispara novamente o workflow que acabou
-        run: |
-          echo "Reiniciando workflow: ${{ github.event.workflow_run.name }}"
+      - name: Verificar e reiniciar workflow
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const run = context.payload.workflow_run;
+            const workflow_id = run.workflow_id;
+            const ref = context.payload.repository.default_branch;
 
-          case "${{ github.event.workflow_run.name }}" in
-            "Persistent Login (Contas 1-5)")
-              WF_FILE="persistent-login-01-05.yml"
-              ;;
-            "Persistent Login (Contas 6-10)")
-              WF_FILE="persistent-login-06-10.yml"
-              ;;
-            "Persistent Login (Contas 11-15)")
-              WF_FILE="persistent-login-11-15.yml"
-              ;;
-            "Persistent Login (Contas 16-20)")
-              WF_FILE="persistent-login-16-20.yml"
-              ;;
-            "Persistent Login (Contas 21-25)")
-              WF_FILE="persistent-login-21-25.yml"
-              ;;
-            "Persistent Login (Contas 26-30)")
-              WF_FILE="persistent-login-26-30.yml"
-              ;;
-            "Persistent Login (Contas 31-35)")
-              WF_FILE="persistent-login-31-35.yml"
-              ;;
-            "Persistent Login (Contas 36-40)")
-              WF_FILE="persistent-login-36-40.yml"
-              ;;
-            "Persistent Login (Contas 41-45)")
-              WF_FILE="persistent-login-41-45.yml"
-              ;;
-            "Persistent Login (Contas 46-50)")
-              WF_FILE="persistent-login-46-50.yml"
-              ;;
-            *)
-              echo "Workflow não mapeado para reinício."
-              exit 0
-              ;;
-          esac
+            core.info(`Workflow: ${run.name}`);
+            core.info(`ID: ${workflow_id}`);
+            core.info(`Conclusão: ${run.conclusion}`);
+            core.info(`Branch: ${ref}`);
 
-          curl --fail-with-body --silent --show-error -X POST \
-            -H "Accept: application/vnd.github+json" \
-            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
-            https://api.github.com/repos/${{ github.repository }}/actions/workflows/$WF_FILE/dispatches \
-            -d '{"ref":"${{ github.ref_name }}"}'
-            
+            try {
+              const { data: workflow } =
+                await github.rest.actions.getWorkflow({
+                  ...context.repo,
+                  workflow_id
+                });
+
+              if (workflow.state !== 'active') {
+                core.warning(`Workflow desativado: ${workflow.state}`);
+                return;
+              }
+
+              const statuses = [
+                'in_progress',
+                'queued',
+                'waiting',
+                'pending',
+                'requested'
+              ];
+
+              for (const status of statuses) {
+                const { data } =
+                  await github.rest.actions.listWorkflowRuns({
+                    ...context.repo,
+                    workflow_id,
+                    branch: ref,
+                    status,
+                    per_page: 1
+                  });
+
+                if (data.total_count > 0) {
+                  core.info(`Workflow já ativo: ${status}`);
+                  return;
+                }
+              }
+
+              const response =
+                await github.rest.actions.createWorkflowDispatch({
+                  ...context.repo,
+                  workflow_id,
+                  ref
+                });
+
+              core.info(`Workflow disparado com sucesso.`);
+              core.info(`Resposta HTTP: ${response.status}`);
+
+            } catch (error) {
+              core.setFailed(
+                `Erro HTTP ${error.status || 'desconhecido'}: ${error.message}`
+              );
+            }
