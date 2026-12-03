@@ -1,7 +1,13 @@
 name: Iniciar todos os logins persistentes
-on: workflow_dispatch
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 */6 * * *'
+
 permissions:
   actions: write
+
 jobs:
   iniciar:
     if: ${{ vars.HABILITAR_REINICIO == 'true' }}
