@@ -324,6 +324,10 @@ class EnterIndeterminado(Exception):
     """A tentativa de ENTER gerou erro; a mensagem pode ou não ter sido enviada."""
 
 
+class VerificacaoSeguranca(Exception):
+    """A página de login está numa verificação de segurança (Cloudflare)."""
+
+
 def diagnosticar_chat(driver, account_id):
     """Coleta apenas sinais simples; não altera o quarto nem a aba."""
     marcar_etapa(account_id, "Diagnóstico: consultando URL e campos disponíveis...", Fore.YELLOW)
@@ -2247,14 +2251,70 @@ def verificar_sessao(driver, index, cliente_ausente_desde):
     """
     marcar_etapa(index, "Sessão: consultando URL e interface...", registrar=DEBUG_SESSAO)
     estado = driver.execute_script("""
+        const seletores = {
+            quartos: '.cursor-pointer.navigation-item.icon.icon-rooms',
+            navegacao: '.navigation-item',
+            chat: 'input.chat-input',
+            chat_placeholder: 'input[placeholder="Fale aqui..."]',
+            purse: '.purse-rec'
+        };
+        const achados = {
+            quartos: false, navegacao: false, chat: false,
+            chat_placeholder: false, purse: false
+        };
+        const textos = [];
+        const frames = [];
+        // O cliente pode viver dentro de um iframe da página do Big Client;
+        // procurar só no documento principal gera falso "interface ausente".
+        const visitar = (doc, profundidade) => {
+            if (!doc || profundidade > 3) return;
+            for (const [nome, seletor] of Object.entries(seletores)) {
+                try {
+                    if (doc.querySelector(seletor)) achados[nome] = true;
+                } catch (e) {}
+            }
+            try {
+                const texto = (doc.body ? doc.body.innerText : '')
+                    .replace(/\\s+/g, ' ').trim();
+                if (texto) textos.push(texto.slice(0, 240));
+            } catch (e) {}
+            let lista = [];
+            try { lista = Array.from(doc.querySelectorAll('iframe')); } catch (e) {}
+            for (const frame of lista) {
+                let src = '';
+                try { src = frame.src || ''; } catch (e) {}
+                frames.push(src.slice(0, 160));
+                try { visitar(frame.contentDocument, profundidade + 1); } catch (e) {}
+            }
+        };
+        visitar(document, 0);
         return {
             url: window.location.href,
-            quartos: !!document.querySelector('.cursor-pointer.navigation-item.icon.icon-rooms'),
-            chat: !!document.querySelector('input.chat-input')
+            titulo: document.title || '',
+            quartos: achados.quartos,
+            navegacao: achados.navegacao,
+            chat: achados.chat,
+            chat_placeholder: achados.chat_placeholder,
+            purse: achados.purse,
+            iframes: frames.length,
+            frames: frames.join(' | ').slice(0, 300),
+            canvas: document.querySelectorAll('canvas').length,
+            webgl: (() => {
+                try {
+                    const c = document.createElement('canvas');
+                    return !!(c.getContext('webgl2') || c.getContext('webgl'));
+                } catch (e) { return false; }
+            })(),
+            elementos: document.querySelectorAll('*').length,
+            texto: textos.join(' || ').slice(0, 400)
         };
     """)
     url_atual = str(estado.get("url") or "")
-    tem_interface = bool(estado.get("quartos") or estado.get("chat"))
+    tem_interface = bool(
+        estado.get("quartos") or estado.get("navegacao")
+        or estado.get("chat") or estado.get("chat_placeholder")
+        or estado.get("purse")
+    )
 
     if not tem_interface:
         if url_atual.rstrip("/") != URL_BIGCLIENT.rstrip("/"):
@@ -2265,13 +2325,31 @@ def verificar_sessao(driver, index, cliente_ausente_desde):
             cliente_ausente_desde = time.monotonic()
             log(
                 f"[Conta {index}] ⚠️ Interface principal não localizada; "
-                "os comandos continuarão com prioridade.",
+                "os comandos continuarão com prioridade. "
+                f"Diagnóstico: título={estado.get('titulo')!r}; "
+                f"quartos={bool(estado.get('quartos'))}; "
+                f"navegação={bool(estado.get('navegacao'))}; "
+                f"chat={bool(estado.get('chat'))}; "
+                f"chat_placeholder={bool(estado.get('chat_placeholder'))}; "
+                f"purse={bool(estado.get('purse'))}; "
+                f"iframes={estado.get('iframes')}; "
+                f"frames={estado.get('frames')!r}; "
+                f"canvas={estado.get('canvas')}; "
+                f"webgl={bool(estado.get('webgl'))}; "
+                f"elementos={estado.get('elementos')}; "
+                f"texto={estado.get('texto')!r}",
                 Fore.YELLOW,
             )
         tempo_ausente = time.monotonic() - cliente_ausente_desde
         marcar_etapa(index, "Sessão: interface temporariamente ausente.",
                      Fore.YELLOW, status="🔄 Cliente carregando", registrar=False)
-        if tempo_ausente >= 90:
+        # O cliente pode demorar vários minutos para sair da tela de
+        # carregamento no runner (5 Chromes simultâneos, WebGL por software).
+        # Só relogar depois de uma ausência longa e contínua da interface.
+        # Relogar é caro agora: o login pode cair na verificação do
+        # Cloudflare e ficar 10 minutos esperando. Dar tempo de sobra
+        # para o cliente terminar de carregar antes de desistir da sessão.
+        if tempo_ausente >= 900:
             log(
                 f"[Conta {index}] ❌ Interface indisponível por {tempo_ausente:.0f}s. Relogando...",
                 Fore.RED,
@@ -2292,7 +2370,8 @@ def verificar_sessao(driver, index, cliente_ausente_desde):
 def iniciar_sessao(username, password, index):
     # Escalona 5 contas por grupo; evita que contas 46–50 aguardem mais de
     # dois minutos só por usarem IDs absolutos altos.
-    time.sleep(((index - 1) % 5) * 3)
+    # Espaça os logins do grupo para não baterem todos no mesmo instante.
+    time.sleep(((index - 1) % 5) * 15)
 
     while True:
         driver = None
@@ -2311,6 +2390,11 @@ def iniciar_sessao(username, password, index):
             options.add_argument("--disable-background-timer-throttling")
             options.add_argument("--disable-renderer-backgrounding")
             options.add_argument("--disable-backgrounding-occluded-windows")
+            # O cliente Nitro precisa de WebGL e o runner não tem GPU; sem
+            # esta permissão o Chrome recente não usa o SwiftShader
+            # (software) e o cliente pode nunca sair da tela inicial.
+            # Só a permissão, sem forçar o backend ANGLE.
+            options.add_argument("--enable-unsafe-swiftshader")
 
             service = Service(ChromeDriverManager().install())
             marcar_etapa(index, "Criando ChromeDriver...", Fore.CYAN)
@@ -2322,7 +2406,8 @@ def iniciar_sessao(username, password, index):
             wait = WebDriverWait(driver, 25)
 
             try:
-                cookie_banner = wait.until(
+                # Banner ausente é o caso comum; não esperar 25s por ele.
+                cookie_banner = WebDriverWait(driver, 5).until(
                     EC.presence_of_element_located((By.ID, "cookie-law-container"))
                 )
                 try:
@@ -2340,11 +2425,69 @@ def iniciar_sessao(username, password, index):
                 pass
 
             marcar_etapa(index, "Preenchendo login...")
-            wait.until(EC.presence_of_element_located((By.NAME, "username"))).send_keys(username)
-            wait.until(EC.presence_of_element_located((By.NAME, "password"))).send_keys(password)
-            btn_login = wait.until(
-                EC.element_to_be_clickable((By.CSS_SELECTOR, ".btn.big.green.login-button"))
-            )
+            try:
+                campo_usuario = wait.until(EC.presence_of_element_located((
+                    By.CSS_SELECTOR,
+                    "input[name='username'], input[autocomplete='username'], "
+                    "input[placeholder*='suário' i], input[placeholder*='sername' i]",
+                )))
+                campo_usuario.send_keys(username)
+                campo_senha = wait.until(EC.presence_of_element_located((
+                    By.CSS_SELECTOR,
+                    "input[name='password'], input[type='password']",
+                )))
+                campo_senha.send_keys(password)
+                btn_login = wait.until(EC.presence_of_element_located((
+                    By.XPATH,
+                    "//*[contains(@class, 'login-button') or "
+                    "(self::button and normalize-space() = 'Entrar')]",
+                )))
+            except TimeoutException:
+                # Sem diagnóstico, um TimeoutException vazio não diz se a
+                # página é um desafio anti-bot, uma tela de erro ou se os
+                # campos de login mudaram de nome.
+                try:
+                    diag = driver.execute_script("""
+                        return {
+                            url: window.location.href,
+                            titulo: document.title || '',
+                            usuario: !!document.querySelector("input[name='username']"),
+                            senha: !!document.querySelector("input[type='password']"),
+                            botao: !!document.querySelector('.login-button'),
+                            iframes: document.querySelectorAll('iframe').length,
+                            texto: (document.body ? document.body.innerText : '')
+                                .replace(/\\s+/g, ' ').trim().slice(0, 300)
+                        };
+                    """)
+                    log(
+                        f"[Conta {index}] ⚠️ Login não localizado. Diagnóstico: "
+                        f"url={diag.get('url')!r}; título={diag.get('titulo')!r}; "
+                        f"campo_usuario={bool(diag.get('usuario'))}; "
+                        f"campo_senha={bool(diag.get('senha'))}; "
+                        f"botao_login={bool(diag.get('botao'))}; "
+                        f"iframes={diag.get('iframes')}; texto={diag.get('texto')!r}",
+                        Fore.YELLOW,
+                    )
+                    texto_diag = (
+                        f"{diag.get('titulo') or ''} {diag.get('texto') or ''}"
+                    ).lower()
+                    if (
+                        "just a moment" in texto_diag
+                        or "security verification" in texto_diag
+                        or "cloudflare" in texto_diag
+                    ):
+                        raise VerificacaoSeguranca(
+                            "verificação de segurança do Cloudflare na página de login"
+                        )
+                except VerificacaoSeguranca:
+                    raise
+                except Exception as erro_diag:
+                    log(
+                        f"[Conta {index}] ⚠️ Login não localizado e o "
+                        f"diagnóstico falhou: {repr(erro_diag)}",
+                        Fore.YELLOW,
+                    )
+                raise
             driver.execute_script("arguments[0].click();", btn_login)
 
             time.sleep(5)
@@ -2394,6 +2537,19 @@ def iniciar_sessao(username, password, index):
                         break
 
                 time.sleep(1)
+
+        except VerificacaoSeguranca:
+            # Repetir o login a cada poucos segundos só reforça o bloqueio.
+            # Esperar de verdade antes da próxima tentativa desta conta.
+            espera = max(60, int(os.getenv("CLOUDFLARE_BACKOFF_SECONDS", "600")))
+            log(
+                f"[Conta {index}] ⏳ Verificação de segurança (Cloudflare). "
+                f"Aguardando {espera}s antes de tentar de novo.",
+                Fore.YELLOW,
+            )
+            marcar_etapa(index, "Aguardando verificação de segurança esfriar.",
+                         Fore.YELLOW, status="⏳ Aguardando", registrar=False)
+            time.sleep(espera)
 
         except Exception as erro:
             log(f"[Conta {index}] ❌ Erro na sessão: {repr(erro)}", Fore.RED)
